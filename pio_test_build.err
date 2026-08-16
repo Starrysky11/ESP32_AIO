@@ -1,0 +1,4 @@
+Usage: platformio test [OPTIONS]
+Try 'platformio test -h' for help.
+
+Error: No such option: -t

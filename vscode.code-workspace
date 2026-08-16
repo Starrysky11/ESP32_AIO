@@ -1,0 +1,45 @@
+{
+	"folders": [
+		{
+			"path": "."
+		}
+	],
+	"settings": {
+		"makefile.extensionOutputFolder": "./.vscode",
+		"files.associations": {
+			"*.ino": "cpp",
+			"mytest.h": "c",
+			"lv_port_indev.h": "c",
+			"lv_log.h": "c",
+			"lv_demos.h": "c",
+			"lvgl.h": "c",
+			"lv_examples.h": "c",
+			"array": "cpp",
+			"initializer_list": "cpp",
+			"list": "cpp",
+			"regex": "cpp",
+			"vector": "cpp",
+			"xhash": "cpp",
+			"xstring": "cpp",
+			"xtree": "cpp",
+			"xutility": "cpp",
+			"algorithm": "cpp",
+			"functional": "cpp",
+			"iterator": "cpp",
+			"memory": "cpp",
+			"xlocmon": "cpp",
+			"xlocnum": "cpp",
+			"xmemory": "cpp",
+			"初始化屏幕": "c",
+			"deque": "cpp",
+			"string": "cpp",
+			"unordered_map": "cpp",
+			"string_view": "cpp",
+			"*.tcc": "cpp",
+			"lv_port_fs.h": "c",
+			"unordered_set": "cpp",
+			"random": "cpp",
+			"lv_chart.h": "c"
+		}
+	}
+}

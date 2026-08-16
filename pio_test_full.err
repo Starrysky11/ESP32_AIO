@@ -1,0 +1,8 @@
+*** [upload] Error 2
+Uploading stage has failed, see errors above. Use `pio test -vvv` option to enable verbose output.
+-------------- esp32-s3-devkitc-1:* [ERRORED] Took 25.20 seconds --------------
+=================================== SUMMARY ===================================
+Environment         Test    Status    Duration
+------------------  ------  --------  ------------
+esp32-s3-devkitc-1  *       ERRORED   00:00:25.203
+================== 1 test cases: 0 succeeded in 00:00:25.203 ==================

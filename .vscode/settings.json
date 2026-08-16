@@ -1,0 +1,7 @@
+{
+    "cmake.sourceDirectory": "D:/ScientificResearch/Project/ESP32_AIO/lib/ArduinoJson-6.x",
+    "files.associations": {
+        "lv_port_fs.h": "c",
+        "new": "cpp"
+    }
+}
