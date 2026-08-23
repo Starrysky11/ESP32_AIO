@@ -11,7 +11,8 @@
 #define JPEG_BUFFER_SIZE 10000  // 储存一张jpeg的图像(240*240 10000大概够了，正常一帧差不多3000)
 #define MOVIE_BUFFER_SIZE 20000 // 理论上是JPEG_BUFFER_SIZE的两倍就够了
 
-#define DMA_BUFFER_SIZE 512 // (16*16*2)
+#define DMA_BUFFER_PIXELS 2048
+#define DMA_BUFFER_SIZE (DMA_BUFFER_PIXELS * sizeof(uint16_t))
 
 #define TFT_MISO -1
 #define TFT_MOSI 23
@@ -64,37 +65,43 @@ bool MjpegPlayDocoder::tft_output(int16_t x, int16_t y, uint16_t w, uint16_t h, 
 
 int MjpegPlayDocoder::JPEGDraw(JPEGDRAW *pDraw)
 {
-//   if (pDraw->y >= tft->height())
-//       return 0;
-    // log_i("Jpeg Draw x is %d, y is %d, width is %d, height is %d", pDraw->x, pDraw->y, pDraw->iWidth, pDraw->iHeight);
-    tft->pushImage(pDraw->x, pDraw->y, pDraw->iWidth, pDraw->iHeight, pDraw->pPixels);
+    if (pDraw->y >= tft->height())
+        return 0;
+
+    const uint32_t pixelCount =
+        (uint32_t)pDraw->iWidth * (uint32_t)pDraw->iHeight;
+    if (pixelCount > DMA_BUFFER_PIXELS) {
+        log_e("JPEG block is too large for DMA: %d x %d",
+              pDraw->iWidth, pDraw->iHeight);
+        return 0;
+    }
+
+    if (m_isUseDMA) {
+        uint16_t *dmaBuffer =
+            (uint16_t *)m_displayBufWithDma[m_dmaBufferSel];
+        m_dmaBufferSel = !m_dmaBufferSel;
+
+        // Copy the decoded block before queuing the SPI DMA transfer.
+        tft->pushImageDMA(
+            pDraw->x,
+            pDraw->y,
+            pDraw->iWidth,
+            pDraw->iHeight,
+            pDraw->pPixels,
+            dmaBuffer
+        );
+    } else {
+        // The normal path sends the decoded block synchronously.
+        tft->pushImage(
+            pDraw->x,
+            pDraw->y,
+            pDraw->iWidth,
+            pDraw->iHeight,
+            pDraw->pPixels
+        );
+    }
     return 1;
 } /* JPEGDraw() */
-MCU_Buffer g_mcu_buf[2];  // 真正的双缓冲
-volatile uint8_t g_buf_idx = 0; // 当前写入缓冲区索引
-QueueHandle_t xRenderQueue;     // 渲染指令队列
-int mcu_draw_callback(JPEGDRAW *pDraw) {
-  if (pDraw->y >= tft->height())
-      return 0;
-    // 将当前MCU数据放入环形队列
-    uint8_t buf_idx = g_buf_idx;
-    while(g_mcu_buf[buf_idx].valid == 1);
-    // 3. 拷贝数据到当前缓冲区
-    memcpy(g_mcu_buf[buf_idx].pixels, pDraw->pPixels, pDraw->iWidth*pDraw->iHeight);
-    g_mcu_buf[buf_idx].x = pDraw->x;
-    g_mcu_buf[buf_idx].y = pDraw->y;
-    g_mcu_buf[buf_idx].mcu_width = pDraw->iWidth;
-    g_mcu_buf[buf_idx].mcu_height = pDraw->iHeight;
-    g_mcu_buf[buf_idx].valid = 1;
-
-    // 4. 发送渲染指令（传递缓冲区索引）
-    xQueueSend(xRenderQueue, &buf_idx, portMAX_DELAY);
-    log_i("Jpeg Draw x is %d, y is %d, width is %d, height is %d\n", pDraw->x, pDraw->y, pDraw->iWidth, pDraw->iHeight);
-    log_i("buf_idx is %d", g_buf_idx);
-    // 5. 切换缓冲区（原子操作避免竞争）
-    g_buf_idx = (buf_idx + 1) % 2;
-    return 1;
-}
 
 uint32_t MjpegPlayDocoder::readJpegFromFile(File *file)
 {
@@ -181,9 +188,18 @@ bool MjpegPlayDocoder::video_start()
         log_i("m_isUseDMA initDma");
         m_displayBuf = (uint8_t *)malloc(MOVIE_BUFFER_SIZE);
         m_jpegBuf = (uint8_t *)malloc(JPEG_BUFFER_SIZE);
-        m_displayBufWithDma[0] = (uint8_t *)heap_caps_malloc(DMA_BUFFER_SIZE, MALLOC_CAP_DMA | MALLOC_CAP_32BIT);
-        m_displayBufWithDma[1] = (uint8_t *)heap_caps_malloc(DMA_BUFFER_SIZE, MALLOC_CAP_DMA | MALLOC_CAP_32BIT);
-        tft->initDMA();
+        m_displayBufWithDma[0] = (uint8_t *)heap_caps_malloc(DMA_BUFFER_SIZE, MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
+        m_displayBufWithDma[1] = (uint8_t *)heap_caps_malloc(DMA_BUFFER_SIZE, MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
+        if (m_displayBufWithDma[0] == NULL || m_displayBufWithDma[1] == NULL) {
+            log_e("DMA buffer allocation failed");
+            video_end();
+            return false;
+        }
+        if (!tft->DMA_Enabled && !tft->initDMA()) {
+            log_e("TFT DMA initialization failed");
+            video_end();
+            return false;
+        }
         // 使用DMA
         // DMADrawer::setup(MOVIE_BUFFER_SIZE, SPI_FREQUENCY, TFT_MOSI, TFT_MISO, TFT_SCLK, TFT_CS, TFT_DC);
     }
@@ -239,13 +255,13 @@ bool MjpegPlayDocoder::video_play_screen(void)
         // Millis_1 = GET_SYS_MILLIS();
         // Draw the image, top left at 0,0 - DMA request is handled in the call-back tft_output() in this sketch
         // TJpgDec.drawJpg(0, 0, m_jpegBuf, jpg_size);
-        if (JpegDec.openRAM(m_jpegBuf, jpg_size, mcu_draw_callback)) { //  JPEGDraw
+        if (JpegDec.openRAM(m_jpegBuf, jpg_size, JPEGDraw)) {
             JpegDec.setPixelType(RGB565_LITTLE_ENDIAN);
-            // JpegDec.setFramebuffer(m_JpegDecFrame);
+            JpegDec.setMaxOutputSize(1);
             JpegDec.decode(0, 0, JPEG_AUTO_ROTATE);
-            // tft->pushImage(0, 0, 240, 240, (uint16_t *)m_JpegDecFrame);
             JpegDec.close();
         }
+        tft->dmaWait();
         // log_i(GET_SYS_MILLIS() - Millis_1);
         tft->endWrite();
     }

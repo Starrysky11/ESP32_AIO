@@ -36,7 +36,7 @@
 #define TFT_MISO 13     //37
 #define TFT_MOSI 42    //35
 #define TFT_SCLK 41     //36
-#define TFT_CS    10 // Not connected
+#define TFT_CS    -1 // TFT CS is not connected; the display is permanently selected
 #define TFT_DC    40
 #define TFT_RST   45  // Connect reset to ensure display initialises
 
