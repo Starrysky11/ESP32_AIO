@@ -21,6 +21,8 @@
 
 
 #define ESP32_DMA
+// ESP32-S3: FSPI DMA is unreliable on many core versions; HSPI is more stable.
+#define USE_HSPI_PORT
 
 
 // #define TFT_MISO 13     //37
@@ -63,7 +65,7 @@
 // #define SPI_FREQUENCY  10000000
 // #define SPI_FREQUENCY  20000000
 // #define SPI_FREQUENCY 27000000 // Actually sets it to 26.67MHz = 80/3
-#define SPI_FREQUENCY  40000000
+#define SPI_FREQUENCY  27000000
 //#define SPI_FREQUENCY  80000000
 
 #define SPI_READ_FREQUENCY  6000000 // 6 MHz is the maximum SPI read speed for the ST7789V

@@ -11,7 +11,8 @@
 #define JPEG_BUFFER_SIZE 10000  // 储存一张jpeg的图像(240*240 10000大概够了，正常一帧差不多3000)
 #define MOVIE_BUFFER_SIZE 20000 // 理论上是JPEG_BUFFER_SIZE的两倍就够了
 
-#define DMA_BUFFER_SIZE 512 // (16*16*2)
+#define DMA_BUFFER_PIXELS 2048
+#define DMA_BUFFER_SIZE (DMA_BUFFER_PIXELS * sizeof(uint16_t))
 
 #define TFT_MISO -1
 #define TFT_MOSI 23
@@ -66,9 +67,39 @@ bool MjpegPlayDocoder::tft_output(int16_t x, int16_t y, uint16_t w, uint16_t h, 
 
 int MjpegPlayDocoder::JPEGDraw(JPEGDRAW *pDraw)
 {
-  if (pDraw->y >= tft->height())
-      return 0;
-    tft->pushImage(pDraw->x, pDraw->y, pDraw->iWidth, pDraw->iHeight, pDraw->pPixels);
+    if (pDraw->y >= tft->height())
+        return 0;
+
+    const uint32_t pixelCount =
+        (uint32_t)pDraw->iWidth * (uint32_t)pDraw->iHeight;
+    if (m_isUseDMA && pixelCount > DMA_BUFFER_PIXELS) {
+        log_e("JPEG block is too large for DMA: %d x %d",
+              pDraw->iWidth, pDraw->iHeight);
+        return 0;
+    }
+
+    if (m_isUseDMA) {
+        uint16_t *dmaBuffer =
+            (uint16_t *)m_displayBufWithDma[m_dmaBufferSel];
+        m_dmaBufferSel = !m_dmaBufferSel;
+
+        tft->pushImageDMA(
+            pDraw->x,
+            pDraw->y,
+            pDraw->iWidth,
+            pDraw->iHeight,
+            pDraw->pPixels,
+            dmaBuffer
+        );
+    } else {
+        tft->pushImage(
+            pDraw->x,
+            pDraw->y,
+            pDraw->iWidth,
+            pDraw->iHeight,
+            pDraw->pPixels
+        );
+    }
     return 1;
 } /* JPEGDraw() */
 
@@ -157,10 +188,18 @@ bool MjpegPlayDocoder::video_start()
         log_i("m_isUseDMA initDma");
         m_displayBuf = (uint8_t *)malloc(MOVIE_BUFFER_SIZE);
         m_jpegBuf = (uint8_t *)malloc(JPEG_BUFFER_SIZE);
-        m_jpegBuf = (uint8_t *)malloc(JPEG_BUFFER_SIZE);
-        m_displayBufWithDma[0] = (uint8_t *)heap_caps_malloc(DMA_BUFFER_SIZE, MALLOC_CAP_DMA | MALLOC_CAP_32BIT);
-        m_displayBufWithDma[1] = (uint8_t *)heap_caps_malloc(DMA_BUFFER_SIZE, MALLOC_CAP_DMA | MALLOC_CAP_32BIT);
-        tft->initDMA();
+        m_displayBufWithDma[0] = (uint8_t *)heap_caps_malloc(DMA_BUFFER_SIZE, MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
+        m_displayBufWithDma[1] = (uint8_t *)heap_caps_malloc(DMA_BUFFER_SIZE, MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
+        if (m_displayBufWithDma[0] == NULL || m_displayBufWithDma[1] == NULL) {
+            log_e("DMA buffer allocation failed");
+            video_end();
+            return false;
+        }
+        if (!tft->DMA_Enabled && !tft->initDMA()) {
+            log_e("TFT DMA initialization failed");
+            video_end();
+            return false;
+        }
         // 使用DMA
         // DMADrawer::setup(MOVIE_BUFFER_SIZE, SPI_FREQUENCY, TFT_MOSI, TFT_MISO, TFT_SCLK, TFT_CS, TFT_DC);
     }
@@ -219,8 +258,12 @@ bool MjpegPlayDocoder::video_play_screen(void)
         // 方式2: 用 JPEGDEC库编解码, 经测试编解码渲染速率达到25fps
         if (JpegDec.openRAM(m_jpegBuf, jpg_size, JPEGDraw)) {
             JpegDec.setPixelType(RGB565_LITTLE_ENDIAN);
+            JpegDec.setMaxOutputSize(1);
             JpegDec.decode(0, 0, JPEG_AUTO_ROTATE);
             JpegDec.close();
+        }
+        if (m_isUseDMA) {
+            tft->dmaWait();
         }
         // log_i(GET_SYS_MILLIS() - Millis_1);
         tft->endWrite();

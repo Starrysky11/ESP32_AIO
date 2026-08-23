@@ -622,6 +622,8 @@ void TFT_eSPI::dmaWait(void)
     assert(ret == ESP_OK);
   }
   spiBusyCheck = 0;
+  SPI_BUSY_CHECK;
+  SET_BUS_WRITE_MODE;
 }
 
 
@@ -681,6 +683,7 @@ void TFT_eSPI::pushImageDMA(int32_t x, int32_t y, int32_t w, int32_t h, uint16_t
   dmaWait();
 
   setAddrWindow(x, y, w, h);
+
   // DMA byte count for transmit is 64Kbytes maximum, so to avoid this constraint
   // small transfers are performed using a blocking call until DMA capacity is reached.
   // User sketch can prevent blocking by managing pixel count and splitting into blocks
@@ -816,7 +819,8 @@ extern "C" void dma_end_callback();
 
 void IRAM_ATTR dma_end_callback(spi_transaction_t *spi_tx)
 {
-  WRITE_PERI_REG(SPI_DMA_CONF_REG(spi_host), 0);
+  // ESP32-S3: reset DMA conf on the active SPI host after each TX.
+  WRITE_PERI_REG(SPI_DMA_CONF_REG(spi_host), 0b11);
 }
 
 /***************************************************************************************
@@ -854,17 +858,31 @@ bool TFT_eSPI::initDMA(bool ctrl_cs)
     .input_delay_ns = 0,
     .spics_io_num = pin,
     .flags = SPI_DEVICE_NO_DUMMY, //0,
-    .queue_size = 1,            // Not using queues
-    .pre_cb = 0, //dc_callback, //Callback to handle D/C line (not used)
+    .queue_size = 3,
+    .pre_cb = 0,
     .post_cb = dma_end_callback //Callback to end transmission
   };
-  ret = spi_bus_initialize(spi_host, &buscfg, DMA_CHANNEL);
-  ESP_ERROR_CHECK(ret);
+  // tft.init() / SPI.begin() already initialized this host — re-calling
+  // spi_bus_initialize corrupts register-bitbang writes on ESP32-S3.
   ret = spi_bus_add_device(spi_host, &devcfg, &dmaHAL);
+  if (ret == ESP_ERR_INVALID_STATE) {
+    ret = spi_bus_initialize(spi_host, &buscfg, DMA_CHANNEL);
+    if (ret != ESP_OK && ret != ESP_ERR_INVALID_STATE) {
+      ESP_ERROR_CHECK(ret);
+    }
+    ret = spi_bus_add_device(spi_host, &devcfg, &dmaHAL);
+  }
   ESP_ERROR_CHECK(ret);
 
   DMA_Enabled = true;
   spiBusyCheck = 0;
+
+  // IDF DMA setup shares the SPI host with TFT_eSPI register writes.
+  // Clear DMA conf and restore USER mode so fillScreen/setAddrWindow work.
+  WRITE_PERI_REG(SPI_DMA_CONF_REG(spi_host), 0);
+  SPI_BUSY_CHECK;
+  SET_BUS_WRITE_MODE;
+
   return true;
 }
 

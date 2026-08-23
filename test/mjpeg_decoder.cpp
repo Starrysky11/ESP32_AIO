@@ -262,7 +262,6 @@ bool MjpegPlayDocoder::video_play_screen(void)
             JpegDec.close();
         }
         tft->dmaWait();
-        // log_i(GET_SYS_MILLIS() - Millis_1);
         tft->endWrite();
     }
     // else

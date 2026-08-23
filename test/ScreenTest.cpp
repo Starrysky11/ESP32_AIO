@@ -9,100 +9,122 @@
 // 1 = SPI DMA + red/blue screen
 // 2 = normal SPI + MJPEG video
 // 3 = SPI DMA + MJPEG video
-#define SCREEN_TEST_MODE 2
+#define SCREEN_TEST_MODE 1
 
 #define SCREEN_TEST_NORMAL_COLOR 0
 #define SCREEN_TEST_DMA_COLOR 1
 #define SCREEN_TEST_NORMAL_VIDEO 2
 #define SCREEN_TEST_DMA_VIDEO 3
 
-#define TEST_BLOCK_SIZE 32
-#define TEST_BLOCK_PIXELS (TEST_BLOCK_SIZE * TEST_BLOCK_SIZE)
-#define TEST_BLOCK_BYTES (TEST_BLOCK_PIXELS * sizeof(uint16_t))
+// Bodmer JPEG-DMA examples use 16x16 MCU tiles (256 pixels, always pure DMA).
+#define TILE_SIZE 16
+#define TILE_PIXELS (TILE_SIZE * TILE_SIZE)
+#define TILE_BYTES (TILE_PIXELS * sizeof(uint16_t))
 #define TEST_VIDEO_PATH "/movie/dayByDay.mjpeg"
 
 TFT_eSPI *tft = new TFT_eSPI(SCREEN_HOR_RES, SCREEN_VER_RES);
 SdCard tf;
 
-static uint16_t colorBlock[TEST_BLOCK_PIXELS];
-static uint16_t *dmaBuffer = nullptr;
+static uint16_t tilePixels[TILE_PIXELS];
+static uint16_t *dmaTileBuf[2] = {nullptr, nullptr};
+static bool dmaTileSel = false;
 static uint16_t currentColor = TFT_RED;
 static uint32_t lastColorFrameMillis = 0;
+static uint32_t frameCounter = 0;
 
 static File videoFile;
 static PlayDocoderBase *videoDecoder = nullptr;
 
-// 判断当前测试是否使用 SPI DMA 传输像素。
 static bool isDmaTest()
 {
   return SCREEN_TEST_MODE == SCREEN_TEST_DMA_COLOR ||
          SCREEN_TEST_MODE == SCREEN_TEST_DMA_VIDEO;
 }
 
-// 判断当前测试是否播放 SD 卡中的 MJPEG 视频。
 static bool isVideoTest()
 {
   return SCREEN_TEST_MODE == SCREEN_TEST_NORMAL_VIDEO ||
          SCREEN_TEST_MODE == SCREEN_TEST_DMA_VIDEO;
 }
 
-// 创建 DMA 可访问的像素缓冲区，并初始化 TFT_eSPI 的 DMA 通道。
+static void initBacklight()
+{
+  ledcSetup(LCD_BL_PWM_CHANNEL, 5000, 8);
+  ledcAttachPin(LCD_BL_PIN, LCD_BL_PWM_CHANNEL);
+  ledcWrite(LCD_BL_PWM_CHANNEL, 255);
+}
+
+static void setBacklight(uint8_t percent)
+{
+  const float duty = 1.0f - constrain(percent, 0, 100) / 100.0f;
+  ledcWrite(LCD_BL_PWM_CHANNEL, (int)(duty * 255));
+}
+
 static void initializeDma()
 {
-  // 申请一个 32x32 RGB565 块的 DMA 缓冲区。
-  dmaBuffer = (uint16_t *)heap_caps_malloc(
-      TEST_BLOCK_BYTES, MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
-  if (dmaBuffer == nullptr) {
-    Serial.println("DMA buffer allocation failed");
-    while (true) {
-      delay(1000);
+  for (uint8_t i = 0; i < 2; ++i) {
+    dmaTileBuf[i] = (uint16_t *)heap_caps_malloc(
+        TILE_BYTES, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (dmaTileBuf[i] == nullptr) {
+      Serial.println("DMA tile buffer allocation failed");
+      while (true) {
+        delay(1000);
+      }
     }
   }
 
-  // 初始化 TFT_eSPI 使用的 SPI DMA 设备；false 表示不由 DMA 控制 CS。
   if (!tft->initDMA(false)) {
     Serial.println("TFT DMA initialization failed");
     while (true) {
       delay(1000);
     }
   }
+
+  Serial.println("DMA initialized");
 }
 
-// 将整屏划分为 32x32 块，并用当前颜色逐块刷新。
-static void drawColorFrame()
+static void fillTilePixels(uint16_t color)
 {
-  // 填充待发送的 RGB565 颜色块。
-  for (uint32_t index = 0; index < TEST_BLOCK_PIXELS; ++index) {
-    colorBlock[index] = currentColor;
+  for (uint32_t i = 0; i < TILE_PIXELS; ++i) {
+    tilePixels[i] = color;
   }
+}
 
-  for (int16_t y = 0; y < SCREEN_VER_RES; y += TEST_BLOCK_SIZE) {
-    for (int16_t x = 0; x < SCREEN_HOR_RES; x += TEST_BLOCK_SIZE) {
-      const uint16_t width =
-          (x + TEST_BLOCK_SIZE <= SCREEN_HOR_RES) ?
-              TEST_BLOCK_SIZE : SCREEN_HOR_RES - x;
-      const uint16_t height =
-          (y + TEST_BLOCK_SIZE <= SCREEN_VER_RES) ?
-              TEST_BLOCK_SIZE : SCREEN_VER_RES - y;
+// Same pattern as TFT_eSPI Flash_Jpg_DMA: 16x16 tiles + pushImageDMA + startWrite.
+static void drawColorFrameDma()
+{
+  fillTilePixels(currentColor);
 
-      // DMA 路径复制到 DMA 缓冲区后异步发送，再等待传输完成。
-      if (isDmaTest()) {
-        tft->pushImageDMA(x, y, width, height, colorBlock, dmaBuffer);
-        tft->dmaWait();
-      } else {
-        // 普通 SPI 路径同步发送当前图像块。
-        tft->pushImage(x, y, width, height, colorBlock);
-      }
+  for (int16_t y = 0; y < SCREEN_VER_RES; y += TILE_SIZE) {
+    for (int16_t x = 0; x < SCREEN_HOR_RES; x += TILE_SIZE) {
+      const int16_t width =
+          (x + TILE_SIZE <= SCREEN_HOR_RES) ? TILE_SIZE : SCREEN_HOR_RES - x;
+      const int16_t height =
+          (y + TILE_SIZE <= SCREEN_VER_RES) ? TILE_SIZE : SCREEN_VER_RES - y;
+      uint16_t *copyBuf = dmaTileBuf[dmaTileSel];
+
+      dmaTileSel = !dmaTileSel;
+      tft->pushImageDMA(x, y, width, height, tilePixels, copyBuf);
     }
   }
+
+  tft->dmaWait();
 }
 
-// 初始化 SD 卡并打开固定的视频文件。
+static void drawColorFrame()
+{
+  if (isDmaTest()) {
+    drawColorFrameDma();
+    return;
+  }
+
+  tft->fillScreen(currentColor);
+}
+
 static void startVideo()
 {
-  // 挂载 SD 卡文件系统。
   tf.init();
-  // 打开 SD 卡中的 MJPEG 视频文件。
+
   videoFile = tf.open(TEST_VIDEO_PATH);
   if (!videoFile) {
     Serial.print("Failed to open video: ");
@@ -110,24 +132,20 @@ static void startVideo()
     return;
   }
 
-  // 根据当前测试模式创建普通或 DMA 视频解码器。
   videoDecoder = new MjpegPlayDocoder(&videoFile, isDmaTest());
 }
 
-// 播放一帧视频；文件结束后释放并重新开始播放。
 static void playVideoFrame()
 {
   if (videoDecoder == nullptr || !videoFile) {
     return;
   }
 
-  // 文件仍有数据时，解码并渲染下一帧。
   if (videoFile.available()) {
     videoDecoder->video_play_screen();
     return;
   }
 
-  // 文件结束时释放当前解码器和文件句柄。
   delete videoDecoder;
   videoDecoder = nullptr;
   videoFile.close();
@@ -136,28 +154,41 @@ static void playVideoFrame()
 
 void setup()
 {
-  // 初始化串口，用于输出测试状态和错误信息。
   Serial.begin(115200);
+  delay(500);
   Serial.println("ScreenTest started");
   Serial.print("Test mode: ");
   Serial.println(SCREEN_TEST_MODE);
 
-  // 初始化 SPI、GPIO、ST7789 控制器和背光。
-  tft->begin();
-  tft->init();
-  // 设置屏幕方向。
-  tft->setRotation(4);
-  // 设置 RGB565 字节交换方式。
-  tft->setSwapBytes(true);
-  // 清空屏幕，确认显示控制器已经正常工作。
-  tft->fillScreen(TFT_BLACK);
+  initBacklight();
 
-  // 只有 DMA 测试模式才初始化 DMA 资源。
+  tft->begin();
+  tft->setRotation(4);
+  tft->setSwapBytes(true);
+  tft->writecommand(ST7789_DISPON);
+
+  // Visible pre-DMA check (same path as Mode 0). If this is black, SPI init failed.
+  tft->fillScreen(TFT_RED);
+  Serial.println("Phase 0: RED 2s (pre-DMA, should match Mode 0)");
+  delay(2000);
+
   if (isDmaTest()) {
     initializeDma();
+
+    Serial.println("Phase 1: fillScreen(GREEN) 3s (register SPI after initDMA)");
+    tft->fillScreen(TFT_GREEN);
+    delay(3000);
+
+    tft->startWrite();
+    Serial.println("Phase 2: pushImageDMA(BLUE) 3s");
+    currentColor = TFT_BLUE;
+    drawColorFrameDma();
+    delay(3000);
+    Serial.println("Phase 3: DMA red/blue loop");
   }
 
-  // 只有视频测试模式才初始化 SD 卡和视频解码器。
+  setBacklight(80);
+
   if (isVideoTest()) {
     startVideo();
   }
@@ -165,17 +196,20 @@ void setup()
 
 void loop()
 {
-  // 视频模式每次循环处理一帧。
   if (isVideoTest()) {
     playVideoFrame();
     return;
   }
 
-  // 双色模式每 500 ms 刷新一次整屏颜色。
   if (millis() - lastColorFrameMillis >= 500) {
     lastColorFrameMillis = millis();
     drawColorFrame();
     currentColor = (currentColor == TFT_RED) ? TFT_BLUE : TFT_RED;
-    Serial.println("color frame drawn");
+    ++frameCounter;
+
+    Serial.printf("dma2 frame %lu color=0x%04X dmaBusy=%d\n",
+                  (unsigned long)frameCounter,
+                  currentColor,
+                  tft->dmaBusy() ? 1 : 0);
   }
 }
